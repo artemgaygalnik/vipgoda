@@ -1,0 +1,199 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<title>Упаковщик книги в HTML (Проверенный)</title>
+<style>
+body{background:#111;color:#eee;font:15px/1.6 monospace;max-width:720px;margin:40px auto;padding:20px}
+input{background:#222;color:#38bdf8;border:1px solid #444;padding:10px 14px;border-radius:6px;font:inherit;cursor:pointer}
+pre{background:#1a1a1a;padding:14px;border-radius:6px;overflow:auto;margin-top:16px;color:#4ade80;font-size:13px}
+</style>
+</head>
+<body>
+
+<h3>Упаковщик книги: Главы + Поиск + Словарь символов + Deflate</h3><br>
+<input type="file" id="f" accept=".html,.htm,.txt">
+<pre id="out">Выберите файл книги (.txt или .html)...</pre>
+
+<script>
+async function deflateBytes(uint8) {
+  const cs = new CompressionStream('deflate-raw');
+  const w = cs.writable.getWriter();
+  w.write(uint8);
+  w.close();
+  const buf = await new Response(cs.readable).arrayBuffer();
+  const bytes = new Uint8Array(buf);
+  let bin = '';
+  for (let i = 0; i < bytes.length; i += 8192) {
+    bin += String.fromCharCode.apply(null, bytes.subarray(i, i + 8192));
+  }
+  return btoa(bin);
+}
+
+document.getElementById('f').onchange = async e => {
+  const file = e.target.files[0];
+  if (!file) return;
+  const raw = await file.text();
+
+  // 1. Извлекаем текст и помечаем HTML-заголовки маркером @@
+  let text = raw;
+  if (/<html|<body|<p|<div|<h[1-4]/i.test(raw)) {
+    const doc = new DOMParser().parseFromString(raw, 'text/html');
+    const clone = doc.body.cloneNode(true);
+    clone.querySelectorAll('script, style').forEach(el => el.remove());
+    clone.querySelectorAll('h1, h2, h3, h4, b, strong').forEach(h => {
+      const t = h.textContent.trim();
+      if (t.length >= 3 && t.length <= 85 && !/[.!?]$/.test(t)) {
+        h.textContent = '\n@@' + t + '\n';
+      }
+    });
+    text = clone.innerText || clone.textContent || raw;
+  }
+
+  // 2. Размечаем заголовки в обычном тексте
+  const lines = text.split(/\r?\n/);
+  const markedLines = lines.map(line => {
+    const t = line.trim();
+    if (!t) return '';
+    if (t.startsWith('@@')) return t;
+    const isUpper = t.length >= 4 && t.length <= 80 && t === t.toUpperCase() && /[А-ЯЁA-Z]/.test(t);
+    const isShortTitle = t.length >= 4 && t.length <= 55 && !/[.!?,;:—–-]$/.test(t) && !/^На\s+\d/.test(t) && /^[А-ЯЁA-Z0-9«"]/.test(t);
+    return (isUpper || isShortTitle) ? ('@@' + t) : t;
+  });
+  const structuredText = markedLines.join('\n');
+
+  // 3. Частотный словарь (1 слово = 1 символ Юникода)
+  const freq = new Map();
+  const words = structuredText.match(/[а-яёa-z]{3,}/gi) || [];
+  for (const w of words) {
+    const key = w.toLowerCase();
+    freq.set(key, (freq.get(key) || 0) + 1);
+  }
+
+  const sorted = [...freq.entries()].sort((a, b) => b[1] - a[1]);
+  const D = [];
+  const map = new Map();
+  const enc = new TextEncoder();
+
+  for (const [word, count] of sorted) {
+    if (D.length >= 6400) break;
+    const byteLen = enc.encode(word).length;
+    if ((byteLen - 3) * count > byteLen + 3) {
+      map.set(word, String.fromCharCode(0xE000 + D.length));
+      D.push(word);
+    }
+  }
+
+  const tokenText = structuredText.replace(/[а-яёa-z]{3,}/gi, m => map.get(m.toLowerCase()) ?? m);
+
+  // 4. Сжатие Deflate
+  const payload = JSON.stringify({ D, T: tokenText });
+  const zippedBase64 = await deflateBytes(enc.encode(payload));
+
+  // 5. Сборка итогового HTML (с безопасным экранированием HTML-символов)
+  const outHtml = [
+    '<!DOCTYPE html>',
+    '<html lang="ru">',
+    '<head>',
+    '<meta charset="utf-8">',
+    '<meta name="viewport" content="width=device-width,initial-scale=1">',
+    '<title>Книга</title>',
+    '<style>',
+    '*{box-sizing:border-box;margin:0;padding:0}',
+    'body{background:#121316;color:#e4e4e7;font:16px/1.65 Georgia,serif;max-width:740px;margin:0 auto;padding:20px}',
+    '.top{position:sticky;top:0;background:#121316;padding:10px 0;z-index:10;border-bottom:1px solid #27272a;margin-bottom:16px;display:flex;gap:8px}',
+    'input{flex:1;padding:10px;background:#18181b;border:1px solid #3f3f46;border-radius:6px;color:#fff;font:15px system-ui,sans-serif}',
+    'button{padding:0 14px;background:#18181b;border:1px solid #3f3f46;border-radius:6px;color:#38bdf8;font:14px system-ui,sans-serif;cursor:pointer}',
+    '#toc{background:#18181b;border:1px solid #27272a;border-radius:8px;padding:12px 16px;margin-bottom:20px;max-height:280px;overflow-y:auto;display:none;font:14px system-ui,sans-serif}',
+    '#toc a{display:block;color:#d4d4d8;text-decoration:none;padding:4px 0;border-bottom:1px dashed #27272a}',
+    '#toc a:hover{color:#38bdf8}',
+    'section{margin-bottom:24px;padding-bottom:16px;border-bottom:1px dashed #27272a}',
+    'h2{font-size:19px;color:#fafafa;margin-bottom:8px;font-weight:normal}',
+    'p{white-space:pre-wrap;color:#d4d4d8}',
+    '</style>',
+    '</head>',
+    '<body>',
+    '<div class="top">',
+    '  <input id="q" placeholder="Поиск по главам и тексту...">',
+    '  <button id="tocBtn">📑 Главы</button>',
+    '</div>',
+    '<nav id="toc"></nav>',
+    '<main id="b">Раздуваем книгу...</main>',
+    '<script>',
+    '(async function(){',
+    '  function esc(s){return s.replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;");}',
+    '  var bin = atob("' + zippedBase64 + '");',
+    '  var bytes = new Uint8Array(bin.length);',
+    '  for (var i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);',
+    '  var ds = new DecompressionStream("deflate-raw");',
+    '  var w = ds.writable.getWriter();',
+    '  w.write(bytes);',
+    '  w.close();',
+    '  var rawJson = await new Response(ds.readable).text();',
+    '  var data = JSON.parse(rawJson);',
+    '  var D = data.D, T = data.T;',
+    '  var full = "";',
+    '  for (var i = 0; i < T.length; i++) {',
+    '    var c = T.charCodeAt(i);',
+    '    full += (c >= 57344 && c < 63744) ? D[c - 57344] : T[i];',
+    '  }',
+    '  var chapters = [];',
+    '  var cur = { title: "Вступление", lines: [] };',
+    '  var allLines = full.split(/\\r?\\n/);',
+    '  for (var i = 0; i < allLines.length; i++) {',
+    '    var line = allLines[i];',
+    '    if (line.indexOf("@@") === 0) {',
+    '      if (cur.lines.length) chapters.push({ title: cur.title, body: cur.lines.join("\\n") });',
+    '      cur = { title: line.slice(2).trim(), lines: [] };',
+    '    } else if (line.trim()) {',
+    '      cur.lines.push(line);',
+    '    }',
+    '  }',
+    '  if (cur.lines.length) chapters.push({ title: cur.title, body: cur.lines.join("\\n") });',
+    '  var toc = document.getElementById("toc");',
+    '  var b = document.getElementById("b");',
+    '  document.getElementById("tocBtn").onclick = function() {',
+    '    toc.style.display = toc.style.display === "block" ? "none" : "block";',
+    '  };',
+    '  function render(filter) {',
+    '    var v = (filter || "").toLowerCase().trim();',
+    '    var matched = v ? chapters.filter(function(c) { return (c.title + " " + c.body).toLowerCase().indexOf(v) !== -1; }) : chapters;',
+    '    var limit = v ? matched.slice(0, 80) : matched;',
+    '    var tocHtml = "", bodyHtml = "";',
+    '    for (var i = 0; i < limit.length; i++) {',
+    '      var safeTitle = esc(limit[i].title);',
+    '      var safeBody = esc(limit[i].body);',
+    '      tocHtml += "<a href=\\"#ch_" + i + "\\" onclick=\\"document.getElementById(\'toc\').style.display=\'none\'\\">" + safeTitle + "</a>";',
+    '      bodyHtml += "<section id=\\"ch_" + i + "\\"><h2>" + safeTitle + "</h2><p>" + safeBody + "</p></section>";',
+    '    }',
+    '    if (v && matched.length > 80) bodyHtml += "<p style=\\"color:#a1a1aa;padding:10px 0\\">Показаны первые 80 из " + matched.length + " совпадений. Уточните запрос.</p>";',
+    '    toc.innerHTML = tocHtml || "<div>Нет глав</div>";',
+    '    b.innerHTML = bodyHtml || "<p>Ничего не найдено</p>";',
+    '  }',
+    '  render("");',
+    '  document.getElementById("q").oninput = function(e) { render(e.target.value); };',
+    '})();',
+    '<\/script>',
+    '</body>',
+    '</html>'
+  ].join('\n');
+
+  const origBytes = enc.encode(raw).length;
+  const finalBytes = enc.encode(outHtml).length;
+  const saved = Math.round((1 - finalBytes / origBytes) * 100);
+
+  document.getElementById('out').textContent =
+    `Исходный файл: ${(origBytes / 1024).toFixed(1)} КБ\n` +
+    `Найдено глав: ${(structuredText.match(/^@@/gm) || []).length}\n` +
+    `Слов в словаре: ${D.length}\n` +
+    `Итоговый HTML: ${(finalBytes / 1024).toFixed(1)} КБ (экономия ${saved}%)`;
+
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(new Blob([outHtml], { type: 'text/html;charset=utf-8' }));
+  a.download = 'kniga-glavy.html';
+  a.click();
+};
+</script>
+</body>
+</html>
+
